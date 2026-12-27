@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory(prefix='sysid-test-') as folder:
         ('sweep', 'friction_sweep_test.cpp', []),
         ('core', 'motor_sysid_test.cpp', []),
         ('adapter', 'motor_identifier_test.cpp', ['-I', str(root/'tests/stubs')]),
+        ('pitch', 'pitch_test.cpp', ['-I', str(root/'tests/stubs')]),
         ('entry', 'sysid_entry_test.cpp', ['-I', str(root/'tests/stubs')]),
         ('shared', 'shared_controller_test.cpp', ['-I', str(root/'tests/stubs')]),
         ('restored', 'restored_equivalence_test.cpp', []),
@@ -31,4 +32,5 @@ with tempfile.TemporaryDirectory(prefix='sysid-test-') as folder:
     subprocess.run([sys.executable, str(root/'tests/test_identify.py'),
                     str(output)], check=True)
 subprocess.run([sys.executable,str(root/'tests/noisy_interval_fit_test.py')],check=True)
+subprocess.run([sys.executable,str(root/'tests/pitch_fit_test.py')],check=True)
 print('All host tests passed. No hardware was accessed.')

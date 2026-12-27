@@ -27,16 +27,26 @@ public:
     euler_->StartWaiting();
     return true;
   }
-  void Update(uint64_t now) {
+  void Update(uint64_t now, bool pitch_mode = false) {
     gyro_new_ = false;
     if (!gyro_)
       return;
+    if (pitch_mode && euler_->Available()) {
+      auto pose = euler_->GetData();
+      pitch_ = pose.Pitch() - pitch_zero_;
+      roll_ = Roll(pose, 0);
+      euler_stamp_ = now;
+      euler_->StartWaiting();
+    }
+    const float cy = pitch_mode ? std::cos(roll_) : 0;
+    const float sz = pitch_mode ? std::sin(roll_) : 0;
     GyroMessage sample;
     float block_area = 0, block_span = 0;
     for (uint32_t n = 0;
          n < 32 && gyro_queue_.Pop(sample) == LibXR::ErrorCode::OK; ++n) {
       const uint64_t TS = sample.timestamp;
-      const float RAW = sign_ * sample.data(axis_);
+      const float RAW = sign_ * (pitch_mode ? cy * sample.data(1) - sz * sample.data(2)
+                                           : sample.data(axis_));
       gyro_y_ = sample.data(1);
       if (gyro_stamp_ && TS > gyro_stamp_) {
         const float DT = static_cast<float>(TS - gyro_stamp_) * 1e-6f;
@@ -52,7 +62,7 @@ public:
     }
     if (gyro_new_)
       omega_ = block_span > 0 ? block_area / block_span : last_raw_;
-    if (euler_->Available()) {
+    if (!pitch_mode && euler_->Available()) {
       pitch_ = euler_->GetData().Pitch() - pitch_zero_;
       euler_stamp_ = now;
       euler_->StartWaiting();
@@ -70,6 +80,12 @@ public:
   bool gyro_new_ = false;
 
 private:
+  template<class T> static auto Roll(T &pose, int) -> decltype(pose.Roll()) {
+    return pose.Roll();
+  }
+  // Pitch-only Euler providers assume a level roll axis.
+  template<class T> static float Roll(T &, long) { return 0; }
+  float roll_ = 0;
   using GyroMessage = LibXR::Topic::Message<Eigen::Matrix<float, 3, 1>>;
   using EulerSubscriber =
       LibXR::Topic::ASyncSubscriber<LibXR::EulerAngle<float>>;

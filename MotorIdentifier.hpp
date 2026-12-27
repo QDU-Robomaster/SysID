@@ -46,7 +46,7 @@ public:
                uint32_t axis = 2, float sign = 1, float pitch_zero = 0) {
     return imu_.Bind(gyro_topic, euler_topic, axis, sign, pitch_zero);
   }
-  // 0 stop/idle; 1 PRBS; 2 multi-speed b/fc sweep. Never starts on boot.
+  // 0 stop/idle; 1 PRBS; 2 multi-speed b/fc sweep. Dedicated pitch: 3 gravity, 4 J, 5 friction.
   volatile uint32_t command_ = 0;
   volatile float omega_imu_ = 0, omega_motor_ = 0, pitch_imu_ = 0, theta_ = 0;
   bool Busy() const { return session_active_ || command_ != 0; }
@@ -63,11 +63,13 @@ public:
       return Finish(BAD_INPUT);
     if (COMMAND == 0)
       return Finish(MANUAL_STOP);
-    if (COMMAND != 1 && COMMAND != 2)
+    if (PitchEnabled() ? (COMMAND < 3 || COMMAND > 5)
+                       : (COMMAND != 1 && COMMAND != 2))
       return Finish(INVALID_COMMAND);
     if (!session_active_) {
       run_command_ = COMMAND;
-      test_mode_ = COMMAND == 1 ? TestMode::PRBS : TestMode::FRICTION;
+      if (PitchEnabled()) BeginPitch(COMMAND);
+      else test_mode_ = COMMAND == 1 ? TestMode::PRBS : TestMode::FRICTION;
       session_active_ = true;
       start_us_ = NOW;
       last_enable_us_ = 0;
@@ -81,6 +83,8 @@ public:
     motor_->Update();
     last_rx_count_ = RX;
     const auto &FB = motor_->GetFeedback();
+    measured_position_ = FB.position;
+    measured_torque_ = FB.torque * feedback_torque_sign_;
     omega_motor_ = FB.omega;
     if (!imu_.Fresh(static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds())))
       return Finish(IMU_OFFLINE);
@@ -120,7 +124,7 @@ public:
                    MOTOR_NEW,
                    imu_.gyro_new_};
     const float OUTPUT = Step(IN);
-    theta_ = FB.position - capture_.header.center;
+    theta_ = PitchEnabled() ? IN.pitch : FB.position - capture_.header.center;
     if (done_)
       return Finish(status_);
     const uint32_t PREVIOUS = observer_->Count();
@@ -136,9 +140,10 @@ public:
   }
 
 protected:
+  float measured_position_ = 0, measured_torque_ = 0;
   // Keep observing IMU while an attached controller owns the motor.
   void UpdateImu(uint64_t now) {
-    imu_.Update(now);
+    imu_.Update(now, PitchEnabled());
     interval_measurements_ = true;
     gyro_area_ = imu_.gyro_area_;
     gyro_stamp_us_ = imu_.GyroTimestamp();

@@ -68,6 +68,10 @@ public:
   // motor; control(false) returns it after the final Relax. No Gimbal dependency.
   SysID(Motor &motor, LibXR::CAN &can_bus, const Param &param,
         const LibXR::Callback<bool> &control = {})
+      : SysID(motor, can_bus, param, control, {}) {}
+
+  SysID(Motor &motor, LibXR::CAN &can_bus, const Param &param,
+        const LibXR::Callback<bool> &control, const SysId::Experiment::PitchParam &pitch)
       : controlled_motor_(motor), control_(control) {
     const bool MOTOR_BOUND =
         Bind(motor, can_bus, param.feedback_id, param.feedback_torque_sign);
@@ -96,6 +100,7 @@ public:
     torque_limit_ = param.torque_limit;
     seed_ = param.seed;
     sweep_param_ = param.sweep;
+    if (pitch.enabled) ConfigurePitch(pitch);
     command_ = 0;
     if (control_.Empty()) controlled_motor_.Relax();
     ready_ = true;
@@ -105,8 +110,31 @@ public:
 
   volatile bool ready_ = false;
 
-  // One thread iteration. Attached mode never reads/writes the motor while idle.
+  // Ozone: expand watch_ only. Write command_ on the instance, not this snapshot.
+  struct Watch {
+    bool ready, pitch, busy, done;
+    uint32_t command, stage, count;
+    Status status;
+    float time_s, motor_position, pitch_rad, omega_imu, omega_motor;
+    float target_pitch, target_rate, torque_cmd, torque_feedback;
+    uintptr_t data_addr;
+    uint32_t data_size;
+  };
+  Watch watch_{};
+
   void Update() {
+    PollOnce();
+    const bool pitch = PitchEnabled();
+    watch_ = {ready_, pitch, Busy(), done_, command_, stage_, count_, status_,
+              time_s_, measured_position_, pitch_imu_, omega_imu_, omega_motor_,
+              pitch ? pitch_run_.target : 0.f, omega_ref_, tau_cmd_, measured_torque_,
+              pitch ? data_addr_ : reinterpret_cast<uintptr_t>(&capture_),
+              pitch ? data_size_ : static_cast<uint32_t>(sizeof(capture_))};
+  }
+
+private:
+  // One thread iteration. Attached mode never reads/writes the motor while idle.
+  void PollOnce() {
     if (!ready_) return;
     if (control_.Empty()) {
       if (!Poll()) {

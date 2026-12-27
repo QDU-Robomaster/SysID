@@ -1,5 +1,34 @@
 # SysID
 
+## Pitch 与 Ozone 快速入口
+
+默认保持原 Yaw 命令 1、2 和二进制格式。Pitch 使用独立配置，复用同一采集内存。将电机实例、CAN ID、反馈和指令力矩换算改为实际 Pitch 电机，在 args 的 control 参数之后加入以下示例。关闭 Pitch 时省略这段。
+
+```yaml
+  - pitch: >-
+      SysId::Experiment::PitchParam{.enabled=true, .lo=-0.30f, .hi=0.06f,
+        .sweep_speed=0.08f, .center=-0.12f, .sine_amp=0.06f, .sine_hz=1.5f,
+        .cycles=0, .speeds={0.10f,0.20f,0.30f,0.40f}, .acceleration=6.f,
+        .approach_speed=0.2f,.settle_s=0.3f,.timeout_s=10.f,.settle_error=0.03f,.settle_rate=0.07f}
+```
+
+Pitch 的位置用 Euler.Pitch() 减 pitch_zero，角速度按 Roll 投影陀螺 Y/Z 后乘 gyro_sign。确认正向电机指令能令该角度增大，再核对实测力矩和速度方向。lo、hi 是目标范围，min_position、max_position 是电机坐标限位。kp、kd、torque_limit 沿用当前实例参数，须能稳定跟踪并克服重力。若长时间停在 stage=0，检查起点跟踪误差和速度。timeout_s 只管到达起点及稳定等待。
+
+Ozone 只需添加 **g_sysid.command_**（可写）和 **g_sysid.watch_**（展开只读快照）。watch_ 汇总就绪、运行状态、阶段、计数、时间、实测角度和角速度、目标、命令与实测力矩、导出地址及字节数。电机值表示最近一次由辨识线程读取的反馈。
+
+| command_ | Pitch 实验 | 建议文件名 |
+| --- | --- | --- |
+| 3 | 慢速双向三角扫，估计重力 | slow.bin |
+| 4 | 正弦运动，换几个 sine_hz 分次采集惯量数据 | sine_1.bin、sine_2.bin |
+| 5 | 四档梯形速度往复，分离 B 和 Fc | speeds.bin |
+| 0 | 手动停止 | |
+
+cycles 为 0 时，正弦默认 8 周期，其余每档往返 1 次。每次等待 done 且 status=2 后暂停 CPU，Save Memory Data 填 watch_.data_addr 的**值**和 watch_.data_size 的字节数，注意十进制与十六进制。下一次启动会覆盖缓冲区。Pitch 约每 8 ms 采样一次，最多 3071 条，超出时分次采集。完成后运行 `python pitch_fit.py slow.bin sine_1.bin sine_2.bin speeds.bin`，详见[拟合说明](docs/pitch_fit.md)。
+
+同一工程可并列放置 Gimbal 和 SysID 模块。推荐分别使用控制 YAML 和辨识 YAML，同一电机只由一个实例操作。若同时启用两个线程，必须由应用层提供下述 control 回调并等待控制线程释放电机。仅将云台设为 RELAX 仍可能反复发送 Relax。
+
+以下原有实验说明适用于 Yaw。
+
 面向 RoboMaster 电机与云台的闭环系统辨识模块，用实测数据估计实装机构的等效转动惯量 **J**、粘性阻尼 **b** 和库仑摩擦项 **fc**，为 LQR 建模、力矩前馈和运动仿真提供参数依据。支持 XRobot/YAML 实例化，在 Ozone 中修改命令即可启动实验。
 
 ## 为什么需要系统辨识

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <new>
 
 // Restored Double Yaw excitation and interval-recording core. No hardware
 // access. Generic: no motor type, machine zero/limits or known inertia is
@@ -98,7 +99,58 @@ public:
   volatile float min_position_ = -1000000.0f;
   volatile float max_position_ = 1000000.0f;
   volatile uint32_t seed_ = 0xACE1;
-  Capture capture_{};
+  struct PitchParam {
+    bool enabled = false;
+    float lo = -.30f, hi = .06f;
+    float sweep_speed = .08f;
+    float center = -.12f, sine_amp = .06f, sine_hz = 1.5f;
+    uint32_t cycles = 0; // Default: eight sine periods, one round trip per speed.
+    float speeds[4] = {.10f, .20f, .30f, .40f};
+    float acceleration = 6;
+    float approach_speed = .20f, settle_s = .30f, timeout_s = 10;
+    float settle_error = .03f, settle_rate = .07f;
+  };
+  struct PitchSample {
+    float time_s, pitch_rad, omega_rad_s, torque_Nm, target_rad, target_rate_rad_s;
+  };
+  static constexpr uint32_t PITCH_CAPACITY = 2 * CAPACITY - 1;
+  struct PitchRun {
+    PitchParam param;
+    float start_position, target, rate, elapsed, settled, phase, next_sample;
+    float kp, kd, limit, min_position, max_position, travel;
+    uint32_t speed_index;
+    struct {
+      uint32_t magic, command, count, record_size;
+    } header;
+    PitchSample samples[PITCH_CAPACITY];
+  };
+  static_assert(sizeof(PitchSample) == 24 && sizeof(PitchRun) <= sizeof(Capture));
+  static_assert(offsetof(PitchRun, samples) - offsetof(PitchRun, header) == 16);
+  union {
+    Capture capture_;
+    PitchRun pitch_run_;
+  };
+  Experiment() : capture_{} {}
+  // PIT1: native little-endian uint32 header followed by six binary32s per row.
+  volatile uintptr_t data_addr_ = 0;
+  volatile uint32_t data_size_ = 0;
+  void ConfigurePitch(const PitchParam &p) {
+    new (&pitch_run_) PitchRun;
+    pitch_enabled_ = true;
+    pitch_run_.param = p;
+    pitch_run_.target = 0;
+    data_addr_ = reinterpret_cast<uintptr_t>(&pitch_run_.header);
+  }
+  bool PitchEnabled() const { return pitch_enabled_; }
+  void BeginPitch(uint32_t command) {
+    pitch_run_.header = {0x31544950, command, 0, sizeof(PitchSample)};
+    data_size_ = sizeof(pitch_run_.header);
+    count_ = 0;
+    stage_ = 0;
+    time_s_ = 0;
+    done_ = false;
+    status_ = WAITING;
+  }
   enum class TestMode : uint32_t { PRBS = 0, FRICTION = 1 };
   volatile TestMode test_mode_ = TestMode::PRBS;
   FrictionSweep::Param sweep_param_{};
@@ -108,6 +160,9 @@ public:
   // V3 adapter supplies full-rate gyro integrals. Core-only reference mode
   // stays endpoint-based so the restored experiment can be regression-tested.
   bool interval_measurements_ = false;
+private:
+  bool pitch_enabled_ = false;
+public:
   float gyro_area_ = 0;
   uint64_t gyro_stamp_us_ = 0;
 
@@ -115,6 +170,7 @@ public:
   void Cancel(Status reason) { Stop(reason); }
 
   float Step(const Input &input) {
+    if (PitchEnabled()) return StepPitch(input);
     if (!enable_) {
       return active_ ? Stop(MANUAL_STOP, &input) : 0.0f;
     }
@@ -261,6 +317,138 @@ private:
            std::isfinite(input.gyro_y) && std::isfinite(input.temperature) &&
            std::isfinite(input.dt);
   }
+  bool StartPitch(const Input &in) {
+    auto &r = pitch_run_;
+    const auto &p = r.param;
+    r.kp = kp_;
+    r.kd = kd_;
+    r.limit = torque_limit_;
+    r.min_position = min_position_;
+    r.max_position = max_position_;
+    r.travel = max_travel_;
+    const float values[] = {r.kp, r.kd, r.limit, r.min_position, r.max_position,
+                            r.travel, p.lo, p.hi, p.approach_speed, p.settle_s,
+                            p.timeout_s, p.settle_error, p.settle_rate};
+    for (float v : values)
+      if (!std::isfinite(v)) return false;
+    if (r.kp <= 0 || r.kd < 0 || r.limit <= 0 || p.lo >= p.hi ||
+        p.approach_speed <= 0 || p.settle_s < 0 || p.timeout_s <= 0 ||
+        p.settle_error <= 0 || p.settle_rate <= 0) return false;
+    if (r.header.command == 3) {
+      if (!std::isfinite(p.sweep_speed) || p.sweep_speed <= 0) return false;
+    } else if (r.header.command == 4) {
+      if (!(p.sine_hz > 0 && std::isfinite(p.sine_hz) && p.sine_amp > 0 &&
+            p.center - p.sine_amp >= p.lo && p.center + p.sine_amp <= p.hi))
+        return false;
+    } else if (r.header.command == 5) {
+      if (!(p.acceleration > 0 && std::isfinite(p.acceleration))) return false;
+      for (float v : p.speeds)
+        if (!(v > 0 && v * v < p.acceleration * (p.hi - p.lo))) return false;
+    } else return false;
+    r.start_position = in.position;
+    r.target = in.pitch;
+    r.rate = r.elapsed = r.settled = r.phase = r.next_sample = 0;
+    r.speed_index = 0;
+    active_ = true;
+    status_ = RUNNING;
+    return true;
+  }
+
+  // Analytic half-strokes avoid integrating through the endpoints on late ticks.
+  bool PitchReference(float dt) {
+    auto &r = pitch_run_;
+    const auto &p = r.param;
+    const auto cmd = r.header.command;
+    const auto cycles = p.cycles ? p.cycles : (cmd == 4 ? 8U : 1U);
+    r.phase += dt;
+    if (cmd == 4) {
+      if (r.phase >= cycles / p.sine_hz) return false;
+      const float w = 6.283185307f * p.sine_hz;
+      r.target = p.center + p.sine_amp * std::sin(w * r.phase);
+      r.rate = p.sine_amp * w * std::cos(w * r.phase);
+      return true;
+    }
+    const float span = p.hi - p.lo;
+    for (;;) {
+      const float v = cmd == 3 ? p.sweep_speed : p.speeds[r.speed_index];
+      const float ramp = cmd == 3 ? 0 : v / p.acceleration;
+      const float half = span / v + ramp;
+      const float duration = 2 * half * cycles;
+      if (r.phase < duration) {
+        const float phase = std::fmod(r.phase, 2 * half);
+        const bool back = phase >= half;
+        const float t = back ? phase - half : phase;
+        float x = v * (t - .5f * ramp), rate = v;
+        if (t < ramp || half - t < ramp) {
+          const float u = std::min(t, half - t);
+          rate = p.acceleration * u;
+          x = .5f * rate * u;
+          if (t > half / 2) x = span - x;
+        }
+        r.target = back ? p.hi - x : p.lo + x;
+        r.rate = back ? -rate : rate;
+        stage_ = r.speed_index + 1;
+        return true;
+      }
+      r.phase -= duration;
+      if (cmd == 3 || ++r.speed_index == 4) return false;
+    }
+  }
+
+  float StepPitch(const Input &in) {
+    if (!enable_) return Stop(MANUAL_STOP);
+    if (!Finite(in)) return Stop(BAD_INPUT);
+    if (!in.motor_online) return Stop(MOTOR_OFFLINE);
+    if (!in.imu_online) return Stop(IMU_OFFLINE);
+    if (in.dt <= 0 || in.dt > .02f) return Stop(BAD_DT);
+    if (in.temperature >= 75) return Stop(OVER_TEMPERATURE);
+    if (!active_ && !StartPitch(in)) return Stop(BAD_INPUT);
+    auto &r = pitch_run_;
+    const auto &p = r.param;
+    position_ = in.pitch;
+    omega_ = in.omega_gyro;
+    if (in.position <= r.min_position + .015f ||
+        in.position >= r.max_position - .015f) return Stop(POSITION_LIMIT);
+    if (r.travel > 0 && std::fabs(in.position - r.start_position) >= r.travel)
+      return Stop(TRAVEL_LIMIT);
+    if (!stage_) {
+      const float start = r.header.command == 4 ? p.center : p.lo;
+      const float step = p.approach_speed * in.dt;
+      const float delta = start - r.target;
+      r.target = std::fabs(delta) <= step ? start : r.target + std::copysign(step, delta);
+      r.rate = r.target == start ? 0 : std::copysign(p.approach_speed, delta);
+      r.elapsed += in.dt;
+      if (r.target == start && std::fabs(in.pitch - start) < p.settle_error &&
+          std::fabs(in.omega_gyro) < p.settle_rate) {
+        r.settled += in.dt;
+        if (r.settled >= p.settle_s) {
+          stage_ = 1;
+          r.elapsed = 0;
+        }
+      } else r.settled = 0;
+      if (r.elapsed > p.timeout_s) return Stop(STOP_NOT_SETTLED);
+    } else {
+      r.elapsed += in.dt;
+      if (!PitchReference(in.dt)) return Stop(DONE);
+      time_s_ = r.elapsed;
+      if (r.elapsed + 1e-6f >= r.next_sample && in.motor_new && in.gyro_new) {
+        auto &n = r.header.count;
+        if (n == PITCH_CAPACITY) return Stop(BUFFER_FULL);
+        r.samples[n++] = {r.elapsed, in.pitch, in.omega_gyro, in.torque_feedback,
+                          r.target, r.rate};
+        count_ = n;
+        data_size_ = sizeof(r.header) + n * sizeof(PitchSample);
+        r.next_sample += .008f;
+        if (r.next_sample <= r.elapsed) r.next_sample = r.elapsed + .008f;
+      }
+    }
+    omega_ref_ = r.rate;
+    const float raw = r.kp * (r.target - in.pitch) + r.kd * (r.rate - in.omega_gyro);
+    if (!std::isfinite(raw)) return Stop(BAD_INPUT);
+    tau_cmd_ = std::clamp(raw, -r.limit, r.limit);
+    return tau_cmd_;
+  }
+
   bool Start(const Input &input) {
     auto &h = capture_.header;
     h = {};
@@ -418,13 +606,13 @@ private:
     return true;
   }
   float Stop(Status status, const Input *input = nullptr) {
-    if (active_ && input && interval_ > 0.0f && Finite(*input))
+    if (!PitchEnabled() && active_ && input && interval_ > 0.0f && Finite(*input))
       Record(*input);
     active_ = false;
     enable_ = false;
     done_ = true;
     status_ = status;
-    capture_.header.status = status;
+    if (!PitchEnabled()) capture_.header.status = status;
     tau_cmd_ = 0.0f;
     prbs_ = 0.0f;
     pd_ = 0.0f;
